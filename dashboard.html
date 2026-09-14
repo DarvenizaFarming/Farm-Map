@@ -95,13 +95,14 @@ if (APP.checkPin()) {
     }
 
     try {
-      const [lines, cons, buyers, bagging, picking, wbs] = await Promise.all([
+      const [lines, cons, buyers, bagging, picking, wbs, deductions] = await Promise.all([
         APP.list(APP.TABLES.consignmentLines, { "fields[]": ["Production Area", "Cartons", "Gross Income", "Variety", "Con #", "Date"] }),
-        APP.list(APP.TABLES.consignments, { "fields[]": ["Con #", "Paid", "Buyer"] }),
+        APP.list(APP.TABLES.consignments, { "fields[]": ["Con #", "Paid", "Buyer", "Date"] }),
         APP.list(APP.TABLES.buyers, { "fields[]": ["Buyer"] }),
         APP.list(APP.TABLES.bagging, { "fields[]": ["Week Of", "Bags", "Bag Colour"] }),
         APP.list(APP.TABLES.picking, { "fields[]": ["Week Of", "Bunches"] }),
-        APP.list(APP.TABLES.weeklyBananaSummary, { "fields[]": ["Week Of", "Bunches Picked", "Cartons Sold", "Cartons per Bunch"] })
+        APP.list(APP.TABLES.weeklyBananaSummary, { "fields[]": ["Week Of", "Bunches Picked", "Cartons Sold", "Cartons per Bunch"] }),
+        APP.list(APP.TABLES.deductions, { "fields[]": ["Amount", "Type", "Con #"] })
       ]);
 
       // ---- Lookup maps ----
@@ -114,8 +115,22 @@ if (APP.checkPin()) {
         consInfo[c.id] = {
           conNum: c.fields["Con #"] || "?",
           paid: !!c.fields.Paid,
+          date: c.fields.Date || "",
           buyer: buyerIds.map(id => buyerName[id]).filter(Boolean).join(", ") || "—"
         };
+      });
+
+      // ---- Deductions by consignment (all deduction types count against net income;
+      // "Freight" is also broken out separately for the avg-freight-per-box figure) ----
+      const deductionsByCon = {};
+      deductions.forEach(d => {
+        const conIds = d.fields["Con #"] || [];
+        const conId = conIds[0];
+        if (!conId) return;
+        const amt = d.fields.Amount || 0;
+        if (!deductionsByCon[conId]) deductionsByCon[conId] = { freight: 0, total: 0 };
+        deductionsByCon[conId].total += amt;
+        if (d.fields.Type === "Freight") deductionsByCon[conId].freight += amt;
       });
 
       // ---- Week series (bagging/picking - bananas only) ----
@@ -147,7 +162,8 @@ if (APP.checkPin()) {
           totalCartons: 0, totalIncome: 0,
           byCrop: {}, byCropIncome: {},
           variety: {}, // name -> {cartons, income}
-          unpaidByCon: {}, // conId -> {cartons, income}
+          unpaidByCon: {}, // conId -> {cartons, income} — always all-time, see note below
+          consRows: {}, // conId -> {cartons, income} — respects the date range filter, for the consignment ledger
         };
         lines.forEach(r => {
           const f = r.fields;
@@ -169,6 +185,12 @@ if (APP.checkPin()) {
             if (!s.variety[variety]) s.variety[variety] = { cartons: 0, income: 0 };
             s.variety[variety].cartons += cartons;
             s.variety[variety].income += income;
+
+            if (conId) {
+              if (!s.consRows[conId]) s.consRows[conId] = { cartons: 0, income: 0 };
+              s.consRows[conId].cartons += cartons;
+              s.consRows[conId].income += income;
+            }
           }
 
           // Unpaid: always all-time, regardless of the date filter above.
@@ -270,22 +292,46 @@ if (APP.checkPin()) {
           </div>
         `;
 
-        // Unpaid consignments list
-        const unpaidRows = unpaidConIds.map(id => ({
-          id, conNum: consInfo[id] ? consInfo[id].conNum : "?",
-          buyer: consInfo[id] ? consInfo[id].buyer : "—",
-          income: s.unpaidByCon[id].income
-        })).sort((a, b) => b.income - a.income);
+        // Consignments ledger — every consignment with qualifying lines in the current
+        // crop tab / date range, most recent first, with per-box and net-income figures.
+        const consRows = Object.keys(s.consRows).map(id => {
+          const info = consInfo[id] || {};
+          const agg = s.consRows[id];
+          const ded = deductionsByCon[id] || { freight: 0, total: 0 };
+          const cartons = agg.cartons;
+          const avgPrice = cartons > 0 ? agg.income / cartons : null;
+          const avgFreight = cartons > 0 ? ded.freight / cartons : null;
+          const netIncome = agg.income - ded.total;
+          return {
+            id, conNum: info.conNum || "?", buyer: info.buyer || "—", date: info.date || "",
+            paid: !!info.paid, cartons, avgPrice, avgFreight, netIncome
+          };
+        }).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
 
         html += `
           <div class="chartcard">
-            <h3>Unpaid consignments${cropFilter ? " — " + cropFilter : ""}</h3>
-            ${unpaidRows.length ? unpaidRows.map(r => `
-              <div class="unpaid-row">
-                <div><div class="con">Con ${r.conNum}</div><div class="buyer">${r.buyer}</div></div>
-                <div class="amt">$${Math.round(r.income).toLocaleString()}</div>
-              </div>
-            `).join("") : '<div class="empty">Nothing outstanding 🎉</div>'}
+            <h3>Consignments${cropFilter ? " — " + cropFilter : ""}${rangeActive ? "" : " (all time)"}</h3>
+            <div class="scroll" style="overflow-x:auto;">
+              <table>
+                <thead><tr>
+                  <th>Con</th><th>Date</th><th>Buyer</th>
+                  <th class="num">Cartons</th><th class="num">$/Box</th><th class="num">Frt/Box</th><th class="num">Net Income</th>
+                </tr></thead>
+                <tbody>
+                  ${consRows.length ? consRows.map(r => `
+                    <tr>
+                      <td>${r.conNum}${r.paid ? '' : ' <span title="Unpaid" style="color:#c62828;">●</span>'}</td>
+                      <td>${r.date || '—'}</td>
+                      <td>${r.buyer}</td>
+                      <td class="num">${r.cartons.toLocaleString()}</td>
+                      <td class="num">${r.avgPrice != null ? '$' + r.avgPrice.toFixed(2) : '—'}</td>
+                      <td class="num">${r.avgFreight != null ? '$' + r.avgFreight.toFixed(2) : '—'}</td>
+                      <td class="num"${r.netIncome < 0 ? ' style="color:#c62828;"' : ''}>$${Math.round(r.netIncome).toLocaleString()}</td>
+                    </tr>
+                  `).join("") : '<tr><td colspan="7" class="empty">No consignments in this range</td></tr>'}
+                </tbody>
+              </table>
+            </div>
           </div>
         `;
 
