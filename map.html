@@ -29,7 +29,7 @@
   .swatch { width:14px; height:14px; border-radius:3px; flex-shrink:0; border:1px solid rgba(0,0,0,.2); }
   .grad-bar { width:120px; height:10px; border-radius:4px; background:linear-gradient(to right, #e8f5e9, #1b5e20); }
   #panel {
-    position:absolute; top:52px; right:0; bottom:0; width:340px; max-width:90vw;
+    position:absolute; top:52px; right:0; bottom:0; width:430px; max-width:95vw;
     background:#fff; z-index:1000; box-shadow:-2px 0 10px rgba(0,0,0,.2);
     overflow-y:auto; padding:16px; transform:translateX(100%); transition:transform .2s ease;
   }
@@ -40,6 +40,11 @@
   #panel table { width:100%; border-collapse:collapse; font-size:12px; margin:8px 0; }
   #panel table td, #panel table th { padding:3px 4px; border-bottom:1px solid #eee; text-align:left; }
   #panel h4 { font-size:12px; text-transform:uppercase; color:#666; margin:14px 0 4px; }
+  #panel .chart-box { position:relative; height:190px; margin:4px 0 2px; }
+  #panel .chart-note { font-size:11px; color:#777; margin:2px 0 6px; }
+  #panel .range-row { font-size:12px; margin:10px 0 0; display:flex; align-items:center; gap:6px; }
+  #panel .range-row select { font-size:12px; padding:2px 4px; }
+  #panel table.num td:not(:first-child), #panel table.num th:not(:first-child) { text-align:right; }
   .icon-emoji { font-size:20px; text-align:center; line-height:26px; }
   .leaflet-popup-content { font-size:13px; }
   .leaflet-popup-content a { color:#1b6e3c; }
@@ -74,6 +79,7 @@
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <script src="app.js"></script>
 <script>
 const JOB_BOARD_URL = "jobs.html";
@@ -82,6 +88,12 @@ const ROTATION_LOG_URL = "cattle.html";
 let map, geoLayer, jobLayerGroup, mobLayerGroup, paddockData, liveData;
 let jobsData = []; // flattened, live from Airtable: {paddock_id, job, type, priority, due, status, assigned, completed}
 let baggingByPaddock = {}; // paddock_id -> {week, bags, colour} for the most recent recorded week
+// Weekly production, keyed by week-start (Monday, ISO) — built in init().
+let bagWeekly = { block:{}, farm:{} };   // block: paddock_id -> {week: bags}; farm: {week: bags}
+let pickWeekly = { block:{}, farm:{} };  // same shape, bunches
+let papayaRows = [];                     // [{date, week, variety, cartons}] — whole farm (not recorded per block)
+let chartWeeks = 26;                     // how many weeks the panel charts show
+let activeCharts = [];
 let colorMode = 'crop';
 const paddockLayers = {}; // paddock_id -> leaflet layer (for centroid lookup)
 
@@ -151,6 +163,226 @@ function styleFor(feature){
 
 function fmt(n){ return (n==null || isNaN(n)) ? '—' : Number(n).toFixed(1); }
 
+// ---- Weekly production helpers ---------------------------------------------
+function weekStart(iso){            // Monday of the week containing iso (YYYY-MM-DD)
+  if(!iso) return null;
+  const d = new Date(String(iso).slice(0,10) + 'T00:00:00Z');
+  if(isNaN(d)) return null;
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay()+6)%7));
+  return d.toISOString().slice(0,10);
+}
+function addWeeks(iso, n){
+  const d = new Date(iso + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + 7*n);
+  return d.toISOString().slice(0,10);
+}
+function shortDate(iso){
+  const d = new Date(iso + 'T00:00:00Z');
+  return d.getUTCDate() + ' ' + ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()];
+}
+// Build {block:{pid:{week:qty}}, farm:{week:qty}} from Airtable rows. A record covering several
+// blocks is split between them in proportion to block area; the farm total counts each record once.
+function buildWeekly(rows, qtyField, blockName, areaOf){
+  const out = { block:{}, farm:{} };
+  rows.forEach(r=>{
+    const wk = weekStart(r.fields['Date'] || r.fields['Week Of']);
+    const qty = Number(r.fields[qtyField]) || 0;
+    if(!wk || !qty) return;
+    out.farm[wk] = (out.farm[wk]||0) + qty;
+    const pids = (r.fields.Block || []).map(id=>blockName[id]).filter(Boolean);
+    if(!pids.length) return;
+    const areas = pids.map(p=>areaOf(p) || 1);
+    const tot = areas.reduce((a,b)=>a+b,0);
+    pids.forEach((pid,i)=>{
+      const m = out.block[pid] = out.block[pid] || {};
+      m[wk] = (m[wk]||0) + qty*areas[i]/tot;
+    });
+  });
+  return out;
+}
+function weekRange(nWeeks, ...sources){
+  let latest = null;
+  sources.forEach(s=> Object.keys(s).forEach(w=>{ if(!latest || w>latest) latest = w; }));
+  if(!latest) return [];
+  const weeks = [];
+  for(let i=nWeeks-1;i>=0;i--) weeks.push(addWeeks(latest, -i));
+  return weeks;
+}
+function destroyCharts(){ activeCharts.forEach(c=>c.destroy()); activeCharts = []; }
+
+// Bars for the selected block (left axis) overlaid on bars for the whole farm (right axis).
+function overlayChart(canvasId, weeks, blockMap, farmMap, blockLabel, colour, unit){
+  const cv = document.getElementById(canvasId);
+  if(!cv) return;
+  const ch = new Chart(cv, {
+    type:'bar',
+    data:{
+      labels: weeks.map(shortDate),
+      datasets:[
+        { label:'Whole farm (right axis)', data: weeks.map(w=>Math.round(farmMap[w]||0)), yAxisID:'yFarm',
+          backgroundColor:'rgba(120,144,156,.40)', borderColor:'rgba(96,125,139,.8)', borderWidth:1,
+          grouped:false, order:2, barPercentage:1.0, categoryPercentage:0.9 },
+        { label: blockLabel + ' (left axis)', data: weeks.map(w=>Math.round(blockMap[w]||0)), yAxisID:'yBlock',
+          backgroundColor: colour, grouped:false, order:1, barPercentage:0.55, categoryPercentage:0.9 }
+      ]
+    },
+    options:{
+      responsive:true, maintainAspectRatio:false,
+      interaction:{ mode:'index', intersect:false },
+      plugins:{ legend:{ position:'bottom', labels:{ boxWidth:10, font:{size:10} } } },
+      scales:{
+        x:{ ticks:{ maxRotation:60, minRotation:45, font:{size:9}, autoSkip:true, maxTicksLimit:14 }, grid:{ display:false } },
+        yBlock:{ position:'left', beginAtZero:true, title:{ display:true, text:blockLabel + ' ' + unit, font:{size:10} }, ticks:{ font:{size:10} } },
+        yFarm:{ position:'right', beginAtZero:true, title:{ display:true, text:'Whole farm ' + unit, font:{size:10} }, ticks:{ font:{size:10} }, grid:{ drawOnChartArea:false } }
+      }
+    }
+  });
+  activeCharts.push(ch);
+}
+function plainBarChart(canvasId, weeks, farmMap, colour, unit, label){
+  const cv = document.getElementById(canvasId);
+  if(!cv) return;
+  activeCharts.push(new Chart(cv, {
+    type:'bar',
+    data:{ labels:weeks.map(shortDate), datasets:[{ label:(label || 'Whole farm') + ' ' + unit, data:weeks.map(w=>Math.round(farmMap[w]||0)), backgroundColor:colour }] },
+    options:{ responsive:true, maintainAspectRatio:false, plugins:{ legend:{display:false} },
+      scales:{ x:{ ticks:{ maxRotation:60, minRotation:45, font:{size:9}, autoSkip:true, maxTicksLimit:14 }, grid:{display:false} },
+               y:{ beginAtZero:true, ticks:{font:{size:10}}, title:{display:true, text:unit, font:{size:10}} } } }
+  }));
+}
+
+const isBananaBlock = p => /banana/i.test(p.current_crop || '');
+// Papaya paddocks (William, Dec 2026): 1A and 10A = red papaya; 18 and 1B = yellow papaw.
+// Greens split to the matching paddocks: green papaya -> red papaya blocks, green papaw -> yellow papaw blocks.
+// Defaults only - overwritten from the 'Papaya Type' field on the active Plantings record.
+const PAPAYA_BLOCK_TYPE = { '1A':'red', '10A':'red', '18':'yellow', '1B':'yellow' };
+const PAPAYA_TYPE_LABEL = { red:'Red papaya', yellow:'Yellow papaw' };
+let papayaWindows = {};   // paddock_id -> {planted, start, end}  (from Plantings, papaya only)
+const isPapayaBlock = p => !!PAPAYA_BLOCK_TYPE[p.paddock_id] || /papaya|papaw/i.test(p.current_crop || '');
+function papayaType(variety){
+  const v = (variety||'').toLowerCase();
+  if(v.startsWith('red') || v === 'green papaya') return 'red';
+  if(v.startsWith('yellow') || v === 'green papaw') return 'yellow';
+  return null;
+}
+function inWindow(pid, date){
+  const w = papayaWindows[pid];
+  return !!(w && w.start && date >= w.start && (!w.end || date < w.end));
+}
+// Papaya picks carry no block, so allocate each pick to the paddock(s) of its type that were in
+// picking on that date (shared by area if more than one).
+function papayaForBlock(pid, areaOf){
+  const type = PAPAYA_BLOCK_TYPE[pid];
+  if(!type) return [];
+  const peers = Object.keys(PAPAYA_BLOCK_TYPE).filter(k=>PAPAYA_BLOCK_TYPE[k]===type);
+  const out = [];
+  papayaRows.forEach(r=>{
+    if(papayaType(r.variety) !== type || !inWindow(pid, r.date)) return;
+    const live = peers.filter(k=>inWindow(k, r.date));
+    const tot = live.reduce((a,k)=>a+areaOf(k),0);
+    out.push({ week:r.week, variety:r.variety, cartons: r.cartons*areaOf(pid)/tot });
+  });
+  return out;
+}
+let papayaAreaOf = () => 1;
+
+function papayaSectionHtml(p){
+  const pid = p.paddock_id, type = PAPAYA_BLOCK_TYPE[pid];
+  if(!type){
+    return `<h4>🥭 Papaw / Papaya production</h4><div class="sub">This block isn't set as red papaya or yellow papaw yet, so production can't be split by block.</div>`;
+  }
+  const label = PAPAYA_TYPE_LABEL[type];
+  let html = `<h4>🥭 ${label} production — Block ${pid}</h4>`;
+  const w = papayaWindows[pid];
+  if(!w || !w.start){
+    return html + `<div class="sub">${w && w.planted ? `Planted ${w.planted}. ` : ''}Not picking yet — production will appear here once a Start Picking date is set for this block in Plantings. Green ${type==='red'?'papaya':'papaw'} will be counted here too.</div>`;
+  }
+  const rows = papayaForBlock(pid, papayaAreaOf);
+  if(!rows.length) return html + `<div class="sub">Picking since ${w.start}, but no ${label.toLowerCase()} picks recorded yet.</div>`;
+  const latest = papayaRows.reduce((m,r)=> r.week>m ? r.week : m, '');
+  const cut = n => addWeeks(latest, -(n-1));
+  const periods = [4,12,52];
+  const byVar = {};
+  let sinceStart = 0;
+  rows.forEach(r=>{
+    const v = byVar[r.variety] = byVar[r.variety] || {4:0,12:0,52:0};
+    periods.forEach(n=>{ if(r.week >= cut(n)) v[n] += r.cartons; });
+    sinceStart += r.cartons;
+  });
+  const list = Object.entries(byVar).sort((a,b)=>b[1][52]-a[1][52]);
+  const tot = {4:0,12:0,52:0};
+  list.forEach(([,v])=>periods.forEach(n=>tot[n]+=v[n]));
+  html += `<div class="sub">${fmt(p.true_area_ha)} ha &middot; picking since ${w.start}. Greens are counted as ${type==='red'?'green papaya':'green papaw'} from this block.</div>`;
+  html += `<table class="num"><tr><th>Cartons by variety</th><th>Last 4 wks</th><th>Last 12 wks</th><th>Last 52 wks</th></tr>`;
+  list.forEach(([name,v])=>{ html += `<tr><td>${name}</td><td>${Math.round(v[4])}</td><td>${Math.round(v[12])}</td><td>${Math.round(v[52])}</td></tr>`; });
+  html += `<tr><th>Total</th><th>${Math.round(tot[4])}</th><th>${Math.round(tot[12])}</th><th>${Math.round(tot[52])}</th></tr></table>`;
+  if(p.true_area_ha) html += `<div class="sub">Since picking started: ${Math.round(sinceStart).toLocaleString()} cartons (${(sinceStart/p.true_area_ha).toFixed(0)} cartons/ha). Latest picking record: week of ${shortDate(latest)}.</div>`;
+  html += `<div class="chart-box"><canvas id="papayaChart"></canvas></div><div class="chart-note">Weekly cartons — Block ${pid} (left axis) over all papaya &amp; papaw (right axis)</div>`;
+  return html;
+}
+
+function bananaSectionHtml(p){
+  const box = (id,note)=>`<div class="chart-box"><canvas id="${id}"></canvas></div><div class="chart-note">${note}</div>`;
+  return `<h4>🍌 Weekly bagging &amp; picking</h4>
+    <div class="range-row">Show last
+      <select id="chartRange">
+        ${[13,26,52,104].map(n=>`<option value="${n}" ${n===chartWeeks?'selected':''}>${n} weeks</option>`).join('')}
+      </select></div>
+    ${box('bagBlockChart','Bags bagged per week — Block '+p.paddock_id)}
+    ${box('bagFarmChart','Bags bagged per week — whole farm')}
+    ${box('pickBlockChart','Bunches picked per week — Block '+p.paddock_id)}
+    ${box('pickFarmChart','Bunches picked per week — whole farm. Records covering several blocks are split by block area.')}`;
+}
+
+// ---- Sugarcane (MSF mill blocks linked to farm paddocks via Mill Blocks > Farm Block) ----
+let millByPid = {};   // paddock_id -> [{mill, area, est, status, cuts:[{date,tonnes,ccs,value,variety}]}]
+const isCaneBlock = p => /cane/i.test(p.current_crop || '');
+function caneSectionHtml(p){
+  const list = millByPid[p.paddock_id];
+  let html = `<h4>🌾 Sugarcane production</h4>`;
+  if(!list || !list.length){
+    return html + `<div class="sub">No MSF mill block is linked to this paddock yet. Set <b>Farm Block</b> on the matching row in the Mill Blocks table and its tonnes, t/ha and CCS will appear here.</div>`;
+  }
+  let area=0, est=0, tonnes=0, ccsT=0, ccsW=0, value=0, cuts=[];
+  list.forEach(m=>{ area+=m.area; est+=m.est; m.cuts.forEach(c=>{ tonnes+=c.tonnes; value+=c.value; if(c.ccs){ ccsT+=c.ccs*c.tonnes; ccsW+=c.tonnes; } cuts.push(c); }); });
+  const ccs = ccsW ? ccsT/ccsW : null;
+  html += `<div class="sub">Mill block${list.length>1?'s':''} ${list.map(m=>m.mill).join(', ')} &middot; ${list.map(m=>m.status||'').filter((v,i,a)=>v&&a.indexOf(v)===i).join(', ') || '—'} &middot; ${list.map(m=>m.variety).filter(Boolean).join(', ')}</div>`;
+  html += `<table class="num"><tr><th></th><th>Actual (cut)</th><th>Estimate</th></tr>
+    <tr><td>Tonnes</td><td>${tonnes.toFixed(1)}</td><td>${est ? est.toFixed(0) : '—'}</td></tr>
+    <tr><td>Tonnes / ha</td><td>${area ? (tonnes/area).toFixed(1) : '—'}</td><td>${area && est ? (est/area).toFixed(1) : '—'}</td></tr>
+    <tr><td>CCS (weighted)</td><td>${ccs ? ccs.toFixed(1) : '—'}</td><td>—</td></tr>
+    <tr><td>Indicative value</td><td>${value ? '$' + Math.round(value).toLocaleString() : '—'}</td><td>—</td></tr>
+    <tr><td>Value / ha</td><td>${area && value ? '$' + Math.round(value/area).toLocaleString() : '—'}</td><td>—</td></tr></table>`;
+  html += `<div class="sub">Mill area ${area.toFixed(2)} ha${list.some(m=>m.shared)?' (shared with neighbouring paddock, split by area)':''}${est && tonnes ? ` &middot; ${(tonnes/est*100).toFixed(0)}% of estimate cut` : ''}. ${cuts.length} rake${cuts.length===1?'':'s'}.</div>`;
+  if(cuts.length){
+    cuts.sort((a,b)=>a.date<b.date?-1:1);
+    html += `<table class="num"><tr><th>Cut</th><th>Tonnes</th><th>CCS</th></tr>` +
+      cuts.map(c=>`<tr><td>${shortDate(c.date)}</td><td>${c.tonnes.toFixed(1)}</td><td>${c.ccs ? c.ccs.toFixed(1) : '—'}</td></tr>`).join('') + `</table>`;
+  }
+  return html;
+}
+
+function drawPanelCharts(p){
+  destroyCharts();
+  if(isBananaBlock(p)){
+    const bagMap = bagWeekly.block[p.paddock_id] || {};
+    const pickMap = pickWeekly.block[p.paddock_id] || {};
+    const weeks = weekRange(chartWeeks, bagWeekly.farm, pickWeekly.farm);
+    plainBarChart('bagBlockChart', weeks, bagMap, '#1e88e5', 'bags / wk', 'Block ' + p.paddock_id);
+    plainBarChart('bagFarmChart', weeks, bagWeekly.farm, '#90a4ae', 'bags / wk', 'Whole farm');
+    plainBarChart('pickBlockChart', weeks, pickMap, '#43a047', 'bunches / wk', 'Block ' + p.paddock_id);
+    plainBarChart('pickFarmChart', weeks, pickWeekly.farm, '#90a4ae', 'bunches / wk', 'Whole farm');
+    const sel = document.getElementById('chartRange');
+    if(sel) sel.addEventListener('change', e=>{ chartWeeks = parseInt(e.target.value,10); drawPanelCharts(p); });
+  }
+  if(isPapayaBlock(p) && papayaWindows[p.paddock_id] && papayaWindows[p.paddock_id].start && document.getElementById('papayaChart')){
+    const farm = {}, blk = {};
+    papayaRows.forEach(r=>{ farm[r.week] = (farm[r.week]||0) + r.cartons; });
+    papayaForBlock(p.paddock_id, papayaAreaOf).forEach(r=>{ blk[r.week] = (blk[r.week]||0) + r.cartons; });
+    overlayChart('papayaChart', weekRange(26, farm), blk, farm, 'Block ' + p.paddock_id, '#ff8c42', 'cartons / wk');
+  }
+}
+
 function openPanel(feature){
   const p = feature.properties;
   const panel = document.getElementById('panel');
@@ -191,11 +423,16 @@ function openPanel(feature){
       const swatch = bg.colour ? `<span style="width:12px;height:12px;border-radius:3px;display:inline-block;background:${BAG_COLOUR_HEX[bg.colour]||'#9e9e9e'};border:1px solid rgba(0,0,0,.25);margin-right:5px;vertical-align:-1px;"></span>` : '';
       html += `<h4>🍌 Bagging</h4><div class="sub">${bg.bags} bags — wk of ${bg.week}${bg.colour ? ` &middot; ${swatch}${bg.colour}` : ''}</div>`;
     }
+    if(isBananaBlock(p)) html += bananaSectionHtml(p);
+    if(isPapayaBlock(p)) html += papayaSectionHtml(p);
+    if(isCaneBlock(p)) html += caneSectionHtml(p);
     body.innerHTML = html;
+    drawPanelCharts(p);
   }
+  if(p.feature_type === 'infrastructure') destroyCharts();
   panel.classList.add('open');
 }
-function closePanel(){ document.getElementById('panel').classList.remove('open'); }
+function closePanel(){ document.getElementById('panel').classList.remove('open'); destroyCharts(); }
 
 function rebuildLegend(){
   const legend = document.getElementById('legend');
@@ -267,9 +504,14 @@ function init(){
     fetch('paddocks.geojson').then(r=>r.json()),
     fetch('live-data.json').then(r=>r.json()),
     APP.list(APP.TABLES.jobs, {"fields[]": ["Job","Type","Block","Status","Priority","Due Date","Assigned To","Completed Date"]}),
-    APP.list(APP.TABLES.blocks, {"fields[]": ["Block"]}),
-    APP.list(APP.TABLES.bagging, {"fields[]": ["Week Of","Bags","Block","Bag Colour"]})
-  ]).then(([geo, live, jobsRaw, blocksRaw, baggingRaw])=>{
+    APP.list(APP.TABLES.blocks, {"fields[]": ["Block","Area (ha)"]}),
+    APP.list(APP.TABLES.bagging, {"fields[]": ["Date","Week Of","Bags","Block","Bag Colour"]}),
+    APP.list(APP.TABLES.picking, {"fields[]": ["Date","Week Of","Bunches","Block"]}),
+    APP.list(APP.TABLES.papayaPicking, {"fields[]": ["Date","Variety","Cartons"]}),
+    APP.list(APP.TABLES.plantings, {"fields[]": ["Planted","Block","Crop","Start Picking","Plough Out","Papaya Type"]}),
+    APP.list(APP.TABLES.millBlocks, {"fields[]": ["Mill Block","Variety Class","Area (ha)","Est Tonnes","Cut Status","Farm Block"]}),
+    APP.list(APP.TABLES.caneHarvest, {"fields[]": ["Date","Mill Block Link","Tonnes","CCS %","Indicative Cane Value ($)"]})
+  ]).then(([geo, live, jobsRaw, blocksRaw, baggingRaw, pickingRaw, papayaRaw, plantingsRaw, millRaw, caneRaw])=>{
     paddockData = geo;
     liveData = live;
     const blockName = {};
@@ -303,6 +545,66 @@ function init(){
           existing.bags += (r.fields.Bags || 0);
           if(!existing.colour) existing.colour = r.fields['Bag Colour'] || null;
         }
+      });
+    });
+    // Weekly series for the panel charts (bagging + picking per block and whole farm; papaya whole farm)
+    const areaByPid = {};
+    geo.features.forEach(f=>{ areaByPid[f.properties.paddock_id] = f.properties.true_area_ha; });
+    const atArea = {};
+    blocksRaw.forEach(b=>{ atArea[b.fields.Block] = b.fields['Area (ha)']; });
+    const areaOf = pid => areaByPid[pid] || atArea[pid] || 1;
+    bagWeekly = buildWeekly(baggingRaw, 'Bags', blockName, areaOf);
+    pickWeekly = buildWeekly(pickingRaw, 'Bunches', blockName, areaOf);
+    papayaRows = papayaRaw.map(r=>({
+      date: String(r.fields['Date']||'').slice(0,10),
+      week: weekStart(r.fields['Date']),
+      variety: r.fields['Variety'] || 'Other',
+      cartons: Number(r.fields['Cartons']) || 0
+    })).filter(r=>r.week && r.cartons);
+    // Plantings drives each paddock's current crop and papaya type/picking window (edit Plantings, map follows).
+    papayaWindows = {};
+    const byPid = {};
+    plantingsRaw.forEach(r=>{
+      (r.fields.Block || []).forEach(bid=>{
+        const pid = blockName[bid]; if(!pid) return;
+        (byPid[pid] = byPid[pid] || []).push(r.fields);
+      });
+    });
+    Object.keys(PAPAYA_BLOCK_TYPE).forEach(k=>delete PAPAYA_BLOCK_TYPE[k]);
+    Object.keys(byPid).forEach(pid=>{
+      const list = byPid[pid].slice().sort((a,b)=> String(b.Planted||'').localeCompare(String(a.Planted||'')));
+      const active = list.find(f=>!f['Plough Out']);
+      const feat = geo.features.find(f=>f.properties.paddock_id === pid);
+      if(feat){
+        if(active && active.Crop){ feat.properties.current_crop = active.Crop; feat.properties.current_status = 'active'; }
+        else if(list[0] && list[0].Crop === feat.properties.current_crop){ feat.properties.current_crop = 'Fallow'; feat.properties.current_status = 'fallow/last crop removed'; }
+      }
+      if(active && active.Crop === 'Papaya'){
+        const t = active['Papaya Type'] || '';
+        PAPAYA_BLOCK_TYPE[pid] = /yellow|papaw/i.test(t) ? 'yellow' : 'red';
+        papayaWindows[pid] = { planted: String(active.Planted||'').slice(0,10), start: String(active['Start Picking']||'').slice(0,10) || null, end: null };
+      }
+    });
+    // Cane: mill blocks -> farm paddock (via Farm Block link), with cuts from Cane Harvest Records
+    millByPid = {};
+    const millCuts = {};
+    caneRaw.forEach(r=>{
+      const mid = (r.fields['Mill Block Link'] || [])[0]; if(!mid) return;
+      (millCuts[mid] = millCuts[mid] || []).push({ date: String(r.fields.Date||'').slice(0,10), tonnes: Number(r.fields.Tonnes)||0,
+        ccs: Number(r.fields['CCS %'])||0, value: Number(r.fields['Indicative Cane Value ($)'])||0 });
+    });
+    millRaw.forEach(m=>{
+      const pids = (m.fields['Farm Block'] || []).map(bid=>blockName[bid]).filter(Boolean);
+      if(!pids.length) return;
+      const tot = pids.reduce((x,p)=>x+areaOf(p),0);
+      pids.forEach(pid=>{
+        const sh = areaOf(pid)/tot;   // a mill block spanning several paddocks is shared by paddock area
+        (millByPid[pid] = millByPid[pid] || []).push({
+          mill: m.fields['Mill Block'], shared: pids.length>1, share: sh,
+          area: (Number(m.fields['Area (ha)'])||0)*sh, est: (Number(m.fields['Est Tonnes'])||0)*sh,
+          status: m.fields['Cut Status'] || '', variety: m.fields['Variety Class'] || '',
+          cuts: (millCuts[m.id] || []).map(c=>({ date:c.date, tonnes:c.tonnes*sh, ccs:c.ccs, value:c.value*sh }))
+        });
       });
     });
     geoLayer = L.geoJSON(geo, {
