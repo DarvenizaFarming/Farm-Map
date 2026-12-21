@@ -29,6 +29,7 @@ const APP = (function () {
     plantings: "tblRbMVMtb3ltU6hk",
     millBlocks: "tblVGqd5dvpjXyX6N",
     caneHarvest: "tblhKnUF5UIXcBJSz",
+    canePayments: "tblacg5E9tlwkwHfs",
     consignments: "tblWWaACf1KjjVXtp",
     buyers: "tblTkb2W04F7Cqhub",
     weeklyBananaSummary: "tblC18gzxl1kJ3fwD",

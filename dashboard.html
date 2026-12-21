@@ -44,6 +44,19 @@
   .unpaid-row .buyer { color:#888; font-size:12px; }
   .unpaid-row .amt { font-weight:700; color:#c62828; }
 
+  .menu { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:4px; }
+  .menu-card { background:#fff; border:1px solid #ddd6c5; border-radius:14px; padding:18px 12px; text-align:center; cursor:pointer; box-shadow:0 2px 6px rgba(0,0,0,.06); font:inherit; color:#1b3a2b; }
+  .menu-card:active { transform:scale(.98); }
+  .menu-card .ico { font-size:30px; display:block; margin-bottom:6px; }
+  .menu-card .ttl { font-size:15px; font-weight:700; }
+  .menu-card .sub { font-size:11px; color:#888; margin-top:3px; }
+  .menu-card.wide { grid-column:1 / -1; }
+  .menu-intro { font-size:14px; color:#555; margin:2px 2px 12px; }
+  .tab.menu-btn { background:#f4f1ea; }
+  .chartbox { position:relative; width:100%; }
+  .seg { display:flex; align-items:center; gap:8px; font-size:12px; color:#666; margin-bottom:14px; }
+  .seg select { flex:1; padding:6px; border:1px solid #ddd6c5; border-radius:8px; font-size:13px; color:#1b3a2b; background:#fff; }
+  .note { font-size:11px; color:#888; margin:6px 2px 0; }
   .loading { padding:60px 20px; text-align:center; color:#888; }
   .empty { padding:16px; text-align:center; color:#888; font-size:13px; }
 </style>
@@ -62,7 +75,19 @@ if (APP.checkPin()) {
   (async function () {
     const app = document.getElementById("app");
     const CROPS = ["Papaya", "Bananas", "Passionfruit"];
-    let currentTab = "Overview";
+    // Views offered on the opening menu. key = tab id; currentTab === null shows the menu.
+    const VIEWS = [
+      { key: "Overview", label: "Whole farm", icon: "🌏", sub: "All crops together", wide: true },
+      { key: "Bananas", label: "Bananas", icon: "🍌", sub: "Cartons, bunches, bagging" },
+      { key: "Papaya", label: "Papaya & papaw", icon: "🥭", sub: "Varieties and income" },
+      { key: "Passionfruit", label: "Passionfruit", icon: "🟣", sub: "Cartons and income" },
+      { key: "Sugarcane", label: "Sugarcane", icon: "🌾", sub: "Tonnes, CCS, mill payments" },
+      { key: "Buyers", label: "Buyer performance", icon: "🤝", sub: "Net $/carton, freight, days to pay", wide: true }
+    ];
+    const VIEW_LABEL = {}; VIEWS.forEach(v => { VIEW_LABEL[v.key] = v.label; });
+    let currentTab = null;
+    let buyerCrop = "";
+    let buyerSortKey = "net", buyerSortDir = "desc";
     let sortKey = "cartons", sortDir = "desc";
     let charts = [];
 
@@ -95,14 +120,18 @@ if (APP.checkPin()) {
     }
 
     try {
-      const [lines, cons, buyers, bagging, picking, wbs, deductions] = await Promise.all([
+      const [lines, cons, buyers, bagging, picking, wbs, deductions, millRaw, caneRaw, payRaw] = await Promise.all([
         APP.list(APP.TABLES.consignmentLines, { "fields[]": ["Production Area", "Cartons", "Gross Income", "Variety", "Con #", "Date"] }),
-        APP.list(APP.TABLES.consignments, { "fields[]": ["Con #", "Paid", "Buyer", "Date"] }),
+        APP.list(APP.TABLES.consignments, { "fields[]": ["Con #", "Paid", "Buyer", "Date", "Payment Date"] }),
         APP.list(APP.TABLES.buyers, { "fields[]": ["Buyer"] }),
         APP.list(APP.TABLES.bagging, { "fields[]": ["Week Of", "Bags", "Bag Colour"] }),
         APP.list(APP.TABLES.picking, { "fields[]": ["Week Of", "Bunches"] }),
         APP.list(APP.TABLES.weeklyBananaSummary, { "fields[]": ["Week Of", "Bunches Picked", "Cartons Sold", "Cartons per Bunch"] }),
-        APP.list(APP.TABLES.deductions, { "fields[]": ["Amount", "Type", "Con #"] })
+        APP.list(APP.TABLES.deductions, { "fields[]": ["Amount", "Type", "Con #"] }),
+        // Cane tables: don't let a problem here take the whole page down
+        APP.list(APP.TABLES.millBlocks, { "fields[]": ["Mill Block", "Area (ha)", "Est Tonnes", "Cut Status", "Variety Class"] }).catch(() => []),
+        APP.list(APP.TABLES.caneHarvest, { "fields[]": ["Date", "Mill Block Link", "Tonnes", "CCS %", "Indicative Cane Value ($)", "Harvest Charge ($)"] }).catch(() => []),
+        APP.list(APP.TABLES.canePayments, { "fields[]": ["Date Received", "Payment Type", "Amount ($)", "Season/Year"] }).catch(() => [])
       ]);
 
       // ---- Lookup maps ----
@@ -116,6 +145,7 @@ if (APP.checkPin()) {
           conNum: c.fields["Con #"] || "?",
           paid: !!c.fields.Paid,
           date: c.fields.Date || "",
+          payDate: c.fields["Payment Date"] || "",
           buyer: buyerIds.map(id => buyerName[id]).filter(Boolean).join(", ") || "—"
         };
       });
@@ -203,27 +233,15 @@ if (APP.checkPin()) {
         return s;
       }
 
-      // ---- Render ----
-      function render() {
-        const cropFilter = currentTab === "Overview" ? null : currentTab;
-        const s = buildStats(cropFilter);
-        const unpaidConIds = Object.keys(s.unpaidByCon);
-        const unpaidTotal = unpaidConIds.reduce((sum, id) => sum + s.unpaidByCon[id].income, 0);
-        const rangeActive = !!(dateFrom || dateTo);
 
-        // Weekly Banana Summary rows within the selected range (or full history if no range set)
-        const wbsInRange = rangeActive ? wbsSorted.filter(r => inRange(r.fields["Week Of"])) : wbsSorted;
-        const totalBunchesPicked = wbsInRange.reduce((sum, r) => sum + (r.fields["Bunches Picked"] || 0), 0);
-        const totalCartonsSoldWBS = wbsInRange.reduce((sum, r) => sum + (r.fields["Cartons Sold"] || 0), 0);
-        const cartonsPerBunch = totalBunchesPicked > 0 ? totalCartonsSoldWBS / totalBunchesPicked : null;
-
-        let html = `<div class="tabs">`;
-        ["Overview", ...CROPS].forEach(t => {
-          html += `<button class="tab${t === currentTab ? " active" : ""}" data-tab="${t}">${t}</button>`;
-        });
-        html += `</div>`;
-
-        html += `
+      // ---- Shared header (tabs + date filter) and wiring ----
+      function tabsHtml() {
+        let h = `<div class="tabs"><button class="tab menu-btn" data-tab="">☰ Menu</button>`;
+        VIEWS.forEach(v => { h += `<button class="tab${v.key === currentTab ? " active" : ""}" data-tab="${v.key}">${v.label}</button>`; });
+        return h + `</div>`;
+      }
+      function filterHtml(rangeActive) {
+        return `
           <div class="filterbar">
             <div class="presets">
               <button class="preset${preset === "all" ? " active" : ""}" data-preset="all">All time</button>
@@ -237,8 +255,223 @@ if (APP.checkPin()) {
               <input type="date" id="toDate" value="${dateTo}">
               ${rangeActive ? '<button class="clear" id="clearRange">Clear</button>' : ''}
             </div>
-          </div>
-        `;
+          </div>`;
+      }
+      function wireCommon() {
+        app.querySelectorAll(".tab").forEach(btn => {
+          btn.addEventListener("click", () => { currentTab = btn.dataset.tab || null; render(); window.scrollTo(0, 0); });
+        });
+        app.querySelectorAll(".preset").forEach(btn => btn.addEventListener("click", () => applyPreset(btn.dataset.preset)));
+        const fromInput = document.getElementById("fromDate");
+        const toInput = document.getElementById("toDate");
+        if (fromInput) fromInput.addEventListener("change", () => { dateFrom = fromInput.value; preset = "custom"; render(); });
+        if (toInput) toInput.addEventListener("change", () => { dateTo = toInput.value; preset = "custom"; render(); });
+        const clearBtn = document.getElementById("clearRange");
+        if (clearBtn) clearBtn.addEventListener("click", () => applyPreset("all"));
+      }
+      function resetCharts() { charts.forEach(c => c.destroy()); charts = []; }
+      const money = n => "$" + Math.round(n).toLocaleString();
+      const money2 = n => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
+
+      // ---- Cane data ----
+      const millById = {};
+      millRaw.forEach(m => {
+        millById[m.id] = { name: m.fields["Mill Block"] || "?", area: Number(m.fields["Area (ha)"]) || 0,
+          est: Number(m.fields["Est Tonnes"]) || 0, status: m.fields["Cut Status"] || "", variety: m.fields["Variety Class"] || "" };
+      });
+      const caneCuts = caneRaw.map(r => ({
+        date: String(r.fields.Date || "").slice(0, 10), mill: (r.fields["Mill Block Link"] || [])[0] || null,
+        tonnes: Number(r.fields.Tonnes) || 0, ccs: Number(r.fields["CCS %"]) || 0,
+        value: Number(r.fields["Indicative Cane Value ($)"]) || 0, charge: Number(r.fields["Harvest Charge ($)"]) || 0
+      }));
+      const canePays = payRaw.map(r => ({
+        date: String(r.fields["Date Received"] || "").slice(0, 10), type: r.fields["Payment Type"] || "",
+        amount: Number(r.fields["Amount ($)"]) || 0, season: r.fields["Season/Year"] || ""
+      })).sort((a, b) => b.date.localeCompare(a.date));
+      function caneTotals() {
+        const cuts = caneCuts.filter(c => inRange(c.date));
+        const pays = canePays.filter(p => inRange(p.date));
+        let tonnes = 0, ccsT = 0, ccsW = 0, value = 0, charge = 0;
+        cuts.forEach(c => { tonnes += c.tonnes; value += c.value; charge += c.charge; if (c.ccs) { ccsT += c.ccs * c.tonnes; ccsW += c.tonnes; } });
+        return { cuts, pays, tonnes, value, charge, ccs: ccsW ? ccsT / ccsW : null, paid: pays.reduce((x, p) => x + p.amount, 0) };
+      }
+
+      // ---- Opening menu ----
+      function renderMenu() {
+        resetCharts();
+        let html = `<div class="menu-intro">What would you like to look at?</div><div class="menu">`;
+        VIEWS.forEach(v => {
+          html += `<button class="menu-card${v.wide ? " wide" : ""}" data-tab="${v.key}"><span class="ico">${v.icon}</span><div class="ttl">${v.label}</div><div class="sub">${v.sub}</div></button>`;
+        });
+        html += `</div>`;
+        app.innerHTML = html;
+        app.querySelectorAll(".menu-card").forEach(btn => btn.addEventListener("click", () => { currentTab = btn.dataset.tab; render(); window.scrollTo(0, 0); }));
+      }
+
+      // ---- Sugarcane view ----
+      function renderCane() {
+        const rangeActive = !!(dateFrom || dateTo);
+        const t = caneTotals();
+        let html = tabsHtml() + filterHtml(rangeActive);
+        html += `<div class="bignums">
+          <div class="bignum"><div class="val">${t.tonnes.toFixed(1)}</div><div class="lbl">Tonnes cut</div></div>
+          <div class="bignum"><div class="val">${t.ccs ? t.ccs.toFixed(1) : "—"}</div><div class="lbl">Average CCS (weighted)</div></div>
+          <div class="bignum"><div class="val">${money(t.value)}</div><div class="lbl">Indicative cane value</div></div>
+          <div class="bignum"><div class="val">${money(t.paid)}</div><div class="lbl">Mill payments received (net)</div></div>
+        </div>`;
+        // Per mill block
+        const rows = Object.keys(millById).map(id => {
+          const m = millById[id];
+          const cuts = t.cuts.filter(c => c.mill === id);
+          const tonnes = cuts.reduce((x, c) => x + c.tonnes, 0);
+          const value = cuts.reduce((x, c) => x + c.value, 0);
+          let ccsT = 0, ccsW = 0; cuts.forEach(c => { if (c.ccs) { ccsT += c.ccs * c.tonnes; ccsW += c.tonnes; } });
+          return { id, name: m.name, status: m.status, area: m.area, est: m.est, tonnes, value, ccs: ccsW ? ccsT / ccsW : null };
+        }).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        const cutRows = rows.filter(r => r.est > 0 && r.status !== "Not cut");
+        html += `<div class="chartcard"><h3>Tonnes cut vs mill estimate — by mill block</h3><div class="chartbox" style="height:${Math.max(200, cutRows.length * 26 + 60)}px"><canvas id="cb1"></canvas></div></div>`;
+        html += `<div class="chartcard"><h3>Tonnes cut &amp; CCS by cutting date</h3><div class="chartbox" style="height:240px"><canvas id="cb2"></canvas></div></div>`;
+        html += `<div class="chartcard"><h3>Mill blocks</h3><div class="scroll" style="overflow-x:auto;"><table>
+          <thead><tr><th>Block</th><th>Status</th><th class="num">Ha</th><th class="num">Est t</th><th class="num">Cut t</th><th class="num">t/ha</th><th class="num">CCS</th><th class="num">Value</th></tr></thead><tbody>
+          ${rows.map(r => `<tr><td>${r.name}</td><td>${r.status || "—"}</td><td class="num">${r.area.toFixed(2)}</td><td class="num">${r.est ? r.est.toFixed(0) : "—"}</td>
+            <td class="num">${r.tonnes ? r.tonnes.toFixed(1) : "—"}</td><td class="num">${r.tonnes && r.area ? (r.tonnes / r.area).toFixed(1) : "—"}</td>
+            <td class="num">${r.ccs ? r.ccs.toFixed(1) : "—"}</td><td class="num">${r.value ? money(r.value) : "—"}</td></tr>`).join("") || '<tr><td colspan="8" class="empty">No mill block data</td></tr>'}
+          </tbody></table></div>
+          <div class="note">Blocks use MSF's block codes. 5A+5B were cut together and appear as one row; the separate 5A and 5B rows are reference only.</div></div>`;
+        html += `<div class="chartcard"><h3>Mill payments received</h3><div class="scroll"><table>
+          <thead><tr><th>Date</th><th>Type</th><th class="num">Amount</th></tr></thead><tbody>
+          ${t.pays.map(p => `<tr><td>${p.date}</td><td>${p.type || "—"}</td><td class="num">${money2(p.amount)}</td></tr>`).join("") || '<tr><td colspan="3" class="empty">No payments in this range</td></tr>'}
+          </tbody></table></div>
+          <div class="note">Payments are net to bank after harvest and other charges. Indicative value is the mill's gross figure per rake and will not match payments exactly.</div></div>`;
+        app.innerHTML = html;
+        wireCommon();
+        resetCharts();
+        const c1 = document.getElementById("cb1");
+        if (c1) charts.push(new Chart(c1, {
+          type: "bar",
+          data: { labels: cutRows.map(r => r.name), datasets: [
+            { label: "Estimate (t)", data: cutRows.map(r => Math.round(r.est)), backgroundColor: "rgba(120,144,156,.45)" },
+            { label: "Cut (t)", data: cutRows.map(r => Math.round(r.tonnes * 10) / 10), backgroundColor: "#7cb342" } ] },
+          options: { indexAxis: "y", responsive: true, maintainAspectRatio: false, scales: { x: { beginAtZero: true } } }
+        }));
+        const byDate = {};
+        t.cuts.forEach(c => { const d = byDate[c.date] = byDate[c.date] || { t: 0, ccsT: 0, ccsW: 0 }; d.t += c.tonnes; if (c.ccs) { d.ccsT += c.ccs * c.tonnes; d.ccsW += c.tonnes; } });
+        const dates = Object.keys(byDate).sort();
+        const c2 = document.getElementById("cb2");
+        if (c2) charts.push(new Chart(c2, {
+          data: { labels: dates, datasets: [
+            { type: "bar", label: "Tonnes cut", data: dates.map(d => Math.round(byDate[d].t * 10) / 10), backgroundColor: "#7cb342", yAxisID: "y" },
+            { type: "line", label: "CCS", data: dates.map(d => byDate[d].ccsW ? +(byDate[d].ccsT / byDate[d].ccsW).toFixed(2) : null), borderColor: "#1b3a2b", backgroundColor: "#1b3a2b", pointRadius: 3, spanGaps: true, yAxisID: "y2" } ] },
+          options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, title: { display: true, text: "tonnes" } },
+            y2: { position: "right", suggestedMin: 6, suggestedMax: 15, grid: { drawOnChartArea: false }, title: { display: true, text: "CCS" } } } }
+        }));
+      }
+
+      // ---- Buyer performance view ----
+      function buyerStats() {
+        const byBuyer = {};
+        const seenCon = {};   // buyer -> {conId: {cartons, income}}
+        lines.forEach(r => {
+          const f = r.fields;
+          if (!inRange(f.Date)) return;
+          if (buyerCrop && (f["Production Area"] || "Unknown") !== buyerCrop) return;
+          const conId = (f["Con #"] || [])[0]; if (!conId) return;
+          const info = consInfo[conId]; if (!info) return;
+          const b = (seenCon[info.buyer] = seenCon[info.buyer] || {});
+          const c = (b[conId] = b[conId] || { cartons: 0, income: 0 });
+          c.cartons += f.Cartons || 0; c.income += f["Gross Income"] || 0;
+        });
+        Object.keys(seenCon).forEach(name => {
+          const o = { name, cons: 0, cartons: 0, gross: 0, freight: 0, credits: 0, unpaidN: 0, unpaidNet: 0, days: [] };
+          Object.keys(seenCon[name]).forEach(conId => {
+            const c = seenCon[name][conId], info = consInfo[conId], ded = deductionsByCon[conId] || { freight: 0, total: 0 };
+            o.cons++; o.cartons += c.cartons; o.gross += c.income; o.freight += ded.freight; o.credits += ded.total - ded.freight;
+            if (!info.paid) { o.unpaidN++; o.unpaidNet += c.income - ded.total; }
+            else if (info.payDate && info.date) {
+              const d = (new Date(info.payDate) - new Date(info.date)) / 86400000;
+              if (d >= 0 && d < 400) o.days.push(d);
+            }
+          });
+          o.net = o.gross - o.freight - o.credits;
+          o.avgDays = o.days.length ? o.days.reduce((x, y) => x + y, 0) / o.days.length : null;
+          byBuyer[name] = o;
+        });
+        return Object.values(byBuyer);
+      }
+      function renderBuyers() {
+        const rangeActive = !!(dateFrom || dateTo);
+        const crops = Array.from(new Set(lines.map(r => r.fields["Production Area"]).filter(Boolean))).sort();
+        let list = buyerStats().filter(b => b.cartons > 0);
+        const per = (b, k) => b.cartons ? b[k] / b.cartons : 0;
+        const keyVal = (b, k) => ({ name: b.name, cons: b.cons, cartons: b.cartons, gross: per(b, "gross"), freight: per(b, "freight"),
+          credits: per(b, "credits"), net: per(b, "net"), netTotal: b.net, days: b.avgDays == null ? -1 : b.avgDays, unpaid: b.unpaidNet })[k];
+        list.sort((a, b) => {
+          const x = keyVal(a, buyerSortKey), y = keyVal(b, buyerSortKey);
+          const r = typeof x === "string" ? x.localeCompare(y) : x - y;
+          return buyerSortDir === "desc" ? -r : r;
+        });
+        const totC = list.reduce((x, b) => x + b.cartons, 0), totNet = list.reduce((x, b) => x + b.net, 0);
+        const totUnpaid = list.reduce((x, b) => x + b.unpaidNet, 0);
+        let html = tabsHtml() + filterHtml(rangeActive);
+        html += `<div class="seg"><span>Crop</span><select id="buyerCrop"><option value="">All crops</option>${crops.map(c => `<option${c === buyerCrop ? " selected" : ""}>${c}</option>`).join("")}</select></div>`;
+        html += `<div class="bignums">
+          <div class="bignum"><div class="val">${list.length}</div><div class="lbl">Buyers</div></div>
+          <div class="bignum"><div class="val">${totC ? money2(totNet / totC) : "—"}</div><div class="lbl">Avg net $ / carton</div></div>
+          <div class="bignum"><div class="val">${money(totNet)}</div><div class="lbl">Net income (after freight &amp; levies)</div></div>
+          <div class="bignum warn"><div class="val">${money(totUnpaid)}</div><div class="lbl">Outstanding (net)</div></div>
+        </div>`;
+        const chartList = list.slice().sort((a, b) => per(b, "net") - per(a, "net"));
+        html += `<div class="chartcard"><h3>Net $ per carton by buyer</h3><div class="chartbox" style="height:${Math.max(180, chartList.length * 28 + 50)}px"><canvas id="bb1"></canvas></div></div>`;
+        html += `<div class="chartcard"><h3>Cartons by buyer</h3><div class="chartbox" style="height:${Math.max(180, chartList.length * 28 + 50)}px"><canvas id="bb2"></canvas></div></div>`;
+        const th = (k, label, num) => `<th class="${num ? "num" : ""}" data-bsort="${k}">${label}${buyerSortKey === k ? (buyerSortDir === "desc" ? " ▾" : " ▴") : ""}</th>`;
+        html += `<div class="chartcard"><h3>Buyers${buyerCrop ? " — " + buyerCrop : ""}${rangeActive ? "" : " (all time)"}</h3><div class="scroll" style="overflow-x:auto;"><table>
+          <thead><tr>${th("name", "Buyer")}${th("cons", "Cons", 1)}${th("cartons", "Cartons", 1)}${th("gross", "Gross $/ctn", 1)}${th("freight", "Frt $/ctn", 1)}${th("credits", "Levy $/ctn", 1)}${th("net", "Net $/ctn", 1)}${th("netTotal", "Net total", 1)}${th("days", "Days to pay", 1)}${th("unpaid", "Unpaid (net)", 1)}</tr></thead><tbody>
+          ${list.map(b => `<tr><td>${b.name}</td><td class="num">${b.cons}</td><td class="num">${b.cartons.toLocaleString()}</td>
+            <td class="num">${money2(per(b, "gross"))}</td><td class="num">${money2(per(b, "freight"))}</td><td class="num">${money2(per(b, "credits"))}</td>
+            <td class="num"><b>${money2(per(b, "net"))}</b></td><td class="num">${money(b.net)}</td>
+            <td class="num">${b.avgDays == null ? "—" : Math.round(b.avgDays)}</td>
+            <td class="num"${b.unpaidNet > 0.5 ? ' style="color:#c62828;"' : ""}>${b.unpaidN ? money(b.unpaidNet) + " (" + b.unpaidN + ")" : "—"}</td></tr>`).join("") || '<tr><td colspan="10" class="empty">No consignments in this range</td></tr>'}
+          </tbody></table></div>
+          <div class="note">Net = gross income less freight and levies/credits recorded in Deductions. Days to pay = consignment date to payment date, paid consignments only. A buyer is the consignment's buyer; Ecoganic-branded fruit sold through Eco Banana shows under whichever buyer the consignment is recorded against.</div></div>`;
+        app.innerHTML = html;
+        wireCommon();
+        const sel = document.getElementById("buyerCrop");
+        if (sel) sel.addEventListener("change", () => { buyerCrop = sel.value; render(); });
+        app.querySelectorAll("th[data-bsort]").forEach(h => h.addEventListener("click", () => {
+          const k = h.dataset.bsort;
+          if (buyerSortKey === k) buyerSortDir = buyerSortDir === "desc" ? "asc" : "desc"; else { buyerSortKey = k; buyerSortDir = k === "name" ? "asc" : "desc"; }
+          render();
+        }));
+        resetCharts();
+        const bar = (id, label, data, colour, fmtFn) => {
+          const cv = document.getElementById(id); if (!cv) return;
+          charts.push(new Chart(cv, { type: "bar",
+            data: { labels: chartList.map(b => b.name), datasets: [{ label, data, backgroundColor: colour }] },
+            options: { indexAxis: "y", responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false },
+              tooltip: { callbacks: { label: c => fmtFn(c.parsed.x) } } }, scales: { x: { beginAtZero: true } } } }));
+        };
+        bar("bb1", "Net $/carton", chartList.map(b => +per(b, "net").toFixed(2)), "#1b3a2b", v => "$" + v.toFixed(2) + " / carton");
+        bar("bb2", "Cartons", chartList.map(b => b.cartons), "#f5c518", v => v.toLocaleString() + " cartons");
+      }
+
+      // ---- Render ----
+      function render() {
+        if (currentTab === null) return renderMenu();
+        if (currentTab === "Sugarcane") return renderCane();
+        if (currentTab === "Buyers") return renderBuyers();
+        const cropFilter = currentTab === "Overview" ? null : currentTab;
+        const s = buildStats(cropFilter);
+        const unpaidConIds = Object.keys(s.unpaidByCon);
+        const unpaidTotal = unpaidConIds.reduce((sum, id) => sum + s.unpaidByCon[id].income, 0);
+        const rangeActive = !!(dateFrom || dateTo);
+
+        // Weekly Banana Summary rows within the selected range (or full history if no range set)
+        const wbsInRange = rangeActive ? wbsSorted.filter(r => inRange(r.fields["Week Of"])) : wbsSorted;
+        const totalBunchesPicked = wbsInRange.reduce((sum, r) => sum + (r.fields["Bunches Picked"] || 0), 0);
+        const totalCartonsSoldWBS = wbsInRange.reduce((sum, r) => sum + (r.fields["Cartons Sold"] || 0), 0);
+        const cartonsPerBunch = totalBunchesPicked > 0 ? totalCartonsSoldWBS / totalBunchesPicked : null;
+
+        let html = tabsHtml() + filterHtml(rangeActive);
 
         html += `
           <div class="bignums">
@@ -251,6 +484,13 @@ if (APP.checkPin()) {
         `;
 
         if (!cropFilter) {
+          const ct = caneTotals();
+          html += `<div class="chartcard"><h3>🌾 Sugarcane (MSF mill)${rangeActive ? "" : " — all time"}</h3>
+            <div class="bignums" style="margin-bottom:0">
+              <div class="bignum"><div class="val">${ct.tonnes.toFixed(0)}</div><div class="lbl">Tonnes cut</div></div>
+              <div class="bignum"><div class="val">${money(ct.paid)}</div><div class="lbl">Mill payments received (net)</div></div>
+            </div>
+            <div class="note">Cane is paid by the mill, so it is shown separately from fruit consignment income above.</div></div>`;
           html += `
             <div class="chartcard"><h3>Cartons by crop</h3><canvas id="c1" height="180"></canvas></div>
             <div class="chartcard"><h3>Income by crop ($)</h3><canvas id="c2" height="180"></canvas></div>
@@ -337,20 +577,7 @@ if (APP.checkPin()) {
 
         app.innerHTML = html;
 
-        // Wire up tabs
-        app.querySelectorAll(".tab").forEach(btn => {
-          btn.addEventListener("click", () => { currentTab = btn.dataset.tab; render(); });
-        });
-        // Wire up date-range filter bar
-        app.querySelectorAll(".preset").forEach(btn => {
-          btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
-        });
-        const fromInput = document.getElementById("fromDate");
-        const toInput = document.getElementById("toDate");
-        if (fromInput) fromInput.addEventListener("change", () => { dateFrom = fromInput.value; preset = "custom"; render(); });
-        if (toInput) toInput.addEventListener("change", () => { dateTo = toInput.value; preset = "custom"; render(); });
-        const clearBtn = document.getElementById("clearRange");
-        if (clearBtn) clearBtn.addEventListener("click", () => applyPreset("all"));
+        wireCommon();
         // Wire up sortable variety headers
         app.querySelectorAll("th[data-sort]").forEach(th => {
           th.addEventListener("click", () => {
